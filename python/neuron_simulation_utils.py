@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 
+from collections.abc import Callable
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.colors import Normalize
@@ -11,6 +12,330 @@ try:
     from IPython.display import display as ipython_display
 except Exception:
     ipython_display = None
+
+# Define the Neuron class.
+class Neuron:
+    def __init__(
+        self,
+        input_count,
+        ltp_trace_tau,
+        ltd_trace_tau,
+        ltp_step_size,
+        ltd_step_size_ratio,
+        weight_ceiling,
+        excitatory_decay_tau,
+        resting_voltage,
+        reset_voltage,
+        excitatory_reversal_voltage,
+        membrane_tau,
+        spike_threshold,
+        noise_multiplier,
+        time_step_ms=1.0,
+        synaptic_weight_decay_tau=np.inf,
+        target_firing_rate_hz=None,
+        initial_mean_drive=None,
+        homeostatic_plasticity_step_size=None,
+        homeostatic_plasticity_firing_rate_integration_tau=5000.0,
+    ):
+        # Model constants
+        self.synapse_count = input_count
+        self.ltp_trace_tau = ltp_trace_tau
+        self.ltd_trace_tau = ltd_trace_tau
+        self.ltp_step_size = ltp_step_size
+        self.ltd_step_size_ratio = ltd_step_size_ratio
+        self.weight_ceiling = weight_ceiling
+        self.excitatory_trace = np.zeros(input_count)
+        self.excitatory_decay_tau = excitatory_decay_tau
+        self.resting_voltage = resting_voltage
+        self.excitatory_reversal_voltage = excitatory_reversal_voltage
+        self.membrane_tau = membrane_tau
+        self.spike_threshold = spike_threshold
+        self.noise_multiplier = noise_multiplier
+        self.time_step_ms = time_step_ms
+        if synaptic_weight_decay_tau is None:
+            self.synaptic_weight_decay_tau = np.inf
+        elif synaptic_weight_decay_tau <= 0:
+            raise ValueError("synaptic_weight_decay_tau must be positive.")
+        else:
+            self.synaptic_weight_decay_tau = synaptic_weight_decay_tau
+
+        # Simulation state
+        self.membrane_voltage = resting_voltage
+        self.reset_voltage = reset_voltage
+        self.elapsed_time_ms = 0.0
+
+        # Track group 1 correlated noise term over time.
+        self.correlated_group_noise_level_hz = 0.0
+
+        # STDP and synaptic state
+        self.input_rates_hz = np.zeros(input_count)
+        self.input_spike_probabilities = np.zeros(input_count)
+        self.presynaptic_trace = np.zeros(input_count)
+        self.postsynaptic_trace = 0.0
+        self.postsynaptic_times_ms = np.array([], dtype=float)
+        self.last_presynaptic_spike_times_ms = np.ones(input_count) * -np.inf
+
+        # Input grouping state (set via configure_inputs)
+        self.input_group_labels = None
+        self.average_correlation_time_ms = None
+        self.group_correlation_flags = None
+        self.group_refresh_intervals_ms = None
+
+        # Target firing rate for homeostatic plasticity
+        self.target_firing_rate_hz = target_firing_rate_hz
+
+        # ḡ (mean drive) ≈ N_eff · w̄ · r (input firing rate) · τ_s (synaptic decay time constant)
+        if initial_mean_drive is None:
+            self.initial_mean_drive = 0.5 # This is arbitrary, but I plan to pass a value most of the time so I'll leave it for now
+        else:
+            self.initial_mean_drive = initial_mean_drive
+
+        self.homeostatic_plasticity_step_size = homeostatic_plasticity_step_size
+        self.homeostatic_plasticity_firing_rate_integration_tau = homeostatic_plasticity_firing_rate_integration_tau
+        self.recent_firing_rate_hz = 0.0
+        if target_firing_rate_hz is None and homeostatic_plasticity_step_size is None:
+            self.homeostatic_plasticity_enabled = False
+        elif target_firing_rate_hz is not None and homeostatic_plasticity_step_size is not None:
+            self.homeostatic_plasticity_enabled = True
+        else:
+            raise ValueError("Both target_firing_rate_hz and homeostatic_plasticity_step_size must be set to enable homeostatic plasticity.")
+
+        self.presynaptic_weight_delta_rule = self.default_presynaptic_weight_delta_rule
+        self.postsynaptic_weight_delta_rule = self.default_postsynaptic_weight_delta_rule
+
+    def _draw_refresh_interval_ms(self):
+        assert self.average_correlation_time_ms is not None, "average_correlation_time_ms must be set before drawing refresh intervals."
+        return round(max(1, self.average_correlation_time_ms + np.random.randn()))
+
+    def _rate_to_spike_probability(self, rates_hz, time_step_ms):
+        return 1 - np.exp(-rates_hz * (time_step_ms / 1000.0))
+
+    def _refresh_uncorrelated_group_rates(self, group_number, time_step_ms):
+        group_mask = self.input_group_labels == group_number
+        if not np.any(group_mask):
+            return
+
+        independent_noise_samples = np.random.randn(np.sum(group_mask))
+        self.input_rates_hz[group_mask] = self.base_presynaptic_cortical_firing_rate_per_ms * (1 + self.noise_multiplier * independent_noise_samples)
+        self.input_rates_hz[group_mask] = np.maximum(self.input_rates_hz[group_mask], 0)
+        self.input_spike_probabilities[group_mask] = self._rate_to_spike_probability(self.input_rates_hz[group_mask], time_step_ms)
+
+        if group_number == 1:
+            self.correlated_group_noise_level_hz = 0.0
+
+    def _refresh_correlated_group_rates(self, group_number, time_step_ms):
+        group_mask = self.input_group_labels == group_number
+        if not np.any(group_mask):
+            return
+
+        shared_noise_sample = np.random.randn()
+        independent_noise_samples = np.random.randn(np.sum(group_mask))
+
+        shared_noise_component = self.noise_multiplier * self.shared_noise_ratio * shared_noise_sample
+
+        self.input_rates_hz[group_mask] = self.base_presynaptic_cortical_firing_rate_per_ms * (
+            1 + self.noise_multiplier * independent_noise_samples + shared_noise_component
+        )
+        self.input_rates_hz[group_mask] = np.maximum(self.input_rates_hz[group_mask], 0)
+        self.input_spike_probabilities[group_mask] = self._rate_to_spike_probability(self.input_rates_hz[group_mask], time_step_ms)
+
+        if group_number == 1:
+            self.correlated_group_noise_level_hz = float(self.base_presynaptic_cortical_firing_rate_per_ms * shared_noise_component)
+
+    def configure_inputs(
+        self,
+        base_presynaptic_cortical_firing_rate_per_ms,
+        shared_noise_ratio,
+        input_group_labels,
+        average_correlation_time_ms,
+        group_correlation_flags=None,
+        time_step_ms=None,
+    ):
+        self.base_presynaptic_cortical_firing_rate_per_ms = base_presynaptic_cortical_firing_rate_per_ms
+        self.shared_noise_ratio = shared_noise_ratio
+
+        # Mean drive scales with N * w, but variance scales with N * w^2.
+        # Therefore by scaling the initial weights with 1/N, we can keep
+        # the mean drive constant while reducing the variance of individual
+        # inputs as N increases.
+        self.synaptic_weights = 2 * np.random.rand(self.synapse_count) * self.initial_mean_drive / (self.synapse_count * (base_presynaptic_cortical_firing_rate_per_ms / 1000) * self.excitatory_decay_tau)
+
+        input_group_labels = np.asarray(input_group_labels)
+        if input_group_labels.shape[0] != self.synapse_count:
+            raise ValueError("input_group_labels must have length input_count")
+
+        self.input_group_labels = input_group_labels
+        self.average_correlation_time_ms = average_correlation_time_ms
+
+        if time_step_ms is not None:
+            self.time_step_ms = time_step_ms
+
+        if group_correlation_flags is None:
+            highest_group_label = int(np.max(input_group_labels))
+            if highest_group_label < 1:
+                raise ValueError("input_group_labels must contain at least one group labeled >= 1")
+            group_correlation_flags = [True] * highest_group_label
+
+        self.group_correlation_flags = list(group_correlation_flags)
+        self.group_refresh_intervals_ms = [self._draw_refresh_interval_ms() for _ in self.group_correlation_flags]
+        self.group_last_refresh_ms = [self.elapsed_time_ms] * len(self.group_correlation_flags)
+
+        for group_index, is_group_correlated in enumerate(self.group_correlation_flags):
+            group_number = group_index + 1
+            if is_group_correlated:
+                self._refresh_correlated_group_rates(group_number, self.time_step_ms)
+            else:
+                self._refresh_uncorrelated_group_rates(group_number, self.time_step_ms)
+
+    # indicate the types (the same as the default functions) in the set_weight_delta_rules method signature:
+    def set_weight_delta_rules(self, 
+                               presynaptic_weight_delta_rule: Callable[[np.ndarray], np.ndarray] | None = None, 
+                               postsynaptic_weight_delta_rule: Callable[[bool], np.ndarray] | None = None
+        ):
+        if presynaptic_weight_delta_rule is not None:
+            self.presynaptic_weight_delta_rule = presynaptic_weight_delta_rule
+        if postsynaptic_weight_delta_rule is not None:
+            self.postsynaptic_weight_delta_rule = postsynaptic_weight_delta_rule
+
+    def default_presynaptic_weight_delta_rule(self, presynaptic_spike_events):
+        weight_delta_vector = np.zeros(self.synapse_count)
+        weight_delta_vector[presynaptic_spike_events] = -(
+            self.ltd_step_size() * self.postsynaptic_trace # * self.weight_ceiling
+        )
+        return weight_delta_vector
+
+    def default_postsynaptic_weight_delta_rule(self, postsynaptic_spike_flag):
+        if not postsynaptic_spike_flag:
+            return np.zeros(self.synapse_count)
+        return self.ltp_step_size * self.presynaptic_trace.copy() # * self.weight_ceiling
+
+    def calculate_weight_delta_on_presynaptic_spike(self, presynaptic_spike_events):
+        return self.presynaptic_weight_delta_rule(presynaptic_spike_events)
+
+    def calculate_weight_delta_on_postsynaptic_spike(self, postsynaptic_spike_flag):
+        return self.postsynaptic_weight_delta_rule(postsynaptic_spike_flag)
+
+    def calculate_postsynaptic_trace_delta(self, postsynaptic_spike_flag):
+        return (-self.postsynaptic_trace + postsynaptic_spike_flag) / self.ltd_trace_tau
+    
+    def calculate_recent_postsynaptic_firing_rate(self, window_ms):
+        # DEPRECATED: This method is no longer used for homeostatic plasticity updates, but can be used for analysis or custom update rules. It calculates the average firing rate over the past window_ms milliseconds based on recorded postsynaptic spike times.
+        if window_ms <= 0:
+            raise ValueError("window_ms must be positive")
+        time_threshold_ms = self.elapsed_time_ms - window_ms
+        if time_threshold_ms < 0:
+            return -1  # Not enough time has elapsed to calculate a valid firing rate
+        
+        recent_spikes = self.postsynaptic_times_ms[self.postsynaptic_times_ms >= time_threshold_ms]
+        return len(recent_spikes) / (window_ms / 1000.0)
+    
+    def ltd_step_size(self):
+        return self.ltd_step_size_ratio * self.ltp_step_size
+    
+    def update_homeostatic_plasticity(self):
+        if not self.homeostatic_plasticity_enabled:
+            return
+        assert self.target_firing_rate_hz is not None and self.homeostatic_plasticity_step_size is not None, "Homeostatic plasticity parameters must be set to update ltd_step_size_ratio."
+        
+        if self.elapsed_time_ms < self.homeostatic_plasticity_firing_rate_integration_tau:
+            return  # Not enough time has elapsed to have a reliable firing rate estimate
+
+        firing_rate_error = self.target_firing_rate_hz - self.recent_firing_rate_hz
+        homeostatic_weight_delta = self.homeostatic_plasticity_step_size * firing_rate_error
+        
+        # Update the ratio of LTD and LTP step sizes to homeostatically adjust overall excitability.
+        # self.ltd_step_size_ratio -= homeostatic_weight_delta
+        self.ltd_step_size_ratio *= (1 - homeostatic_weight_delta)
+
+        if self.elapsed_time_ms % 5000 == 0:
+            print(f"\rUpdated ltd_step_size_ratio to {self.ltd_step_size_ratio:.4f} based on recent firing rate of {self.recent_firing_rate_hz:.2f} Hz (error: {firing_rate_error:.2f} Hz) at time {self.elapsed_time_ms}", end="")
+
+    def tick(self, presynaptic_spike_events=None):
+        if self.input_group_labels is None or self.group_refresh_intervals_ms is None:
+            raise ValueError("Call configure_inputs(input_group_labels, average_correlation_time_ms, ...) before tick().")
+
+        self.elapsed_time_ms += self.time_step_ms
+
+        # Randomly determine which presynaptic neurons spike based on their current probabilities.
+        if presynaptic_spike_events is None:
+            presynaptic_spike_events = np.random.rand(self.synapse_count) <= self.input_spike_probabilities
+
+        # Presynaptic spikes and presynaptic trace update.
+        self.last_presynaptic_spike_times_ms[presynaptic_spike_events] = self.elapsed_time_ms
+        self.presynaptic_trace += (-self.presynaptic_trace * self.time_step_ms + presynaptic_spike_events) / self.ltp_trace_tau
+
+        # Sum exponentially decaying EPSCs from all presynaptic spikes.
+        self.excitatory_trace *= np.exp(-self.time_step_ms / self.excitatory_decay_tau)
+        self.excitatory_trace[presynaptic_spike_events] += 1.0
+        total_excitatory_conductance = float(np.dot(self.synaptic_weights, self.excitatory_trace))
+
+        # Leaky membrane potential update.
+        membrane_voltage_delta = (
+            self.resting_voltage - self.membrane_voltage
+            + total_excitatory_conductance * (self.excitatory_reversal_voltage - self.membrane_voltage)
+        ) * self.time_step_ms / self.membrane_tau
+        self.membrane_voltage += membrane_voltage_delta
+
+        # Postsynaptic spike and weight update.
+        postsynaptic_spike_flag = 0
+        postsynaptic_weight_delta = np.zeros(self.synapse_count)
+
+        if self.membrane_voltage >= self.spike_threshold:
+            self.membrane_voltage = self.reset_voltage
+            postsynaptic_spike_flag = 1
+            self.postsynaptic_times_ms = np.append(self.postsynaptic_times_ms, self.elapsed_time_ms)
+
+            postsynaptic_weight_delta = self.calculate_weight_delta_on_postsynaptic_spike(postsynaptic_spike_flag)
+
+            self.synaptic_weights += postsynaptic_weight_delta
+
+        # Update postsynaptic trace.
+        self.postsynaptic_trace += (-self.postsynaptic_trace * self.time_step_ms + postsynaptic_spike_flag) / self.ltd_trace_tau
+
+        # Update firing rate trace for homeostatic plasticity.
+        instantaneous_rate_hz = (postsynaptic_spike_flag) * (1000 / self.time_step_ms)  # Convert spike occurrence to instantaneous firing rate in Hz
+        recent_firing_rate_delta = (
+            instantaneous_rate_hz - self.recent_firing_rate_hz
+        ) * (self.time_step_ms / self.homeostatic_plasticity_firing_rate_integration_tau)
+        
+        self.recent_firing_rate_hz += recent_firing_rate_delta
+
+        # Update homeostatic plasticity if enabled.
+        if self.homeostatic_plasticity_enabled:
+            self.update_homeostatic_plasticity()
+
+        # Presynaptic-triggered weight update.
+        presynaptic_weight_delta = self.calculate_weight_delta_on_presynaptic_spike(presynaptic_spike_events)
+        self.synaptic_weights += presynaptic_weight_delta
+        if np.isfinite(self.synaptic_weight_decay_tau):
+            decay_factor = np.exp(-self.time_step_ms / self.synaptic_weight_decay_tau)
+            self.synaptic_weights *= decay_factor  # Exponential decay from decay time constant
+
+        # Clamp weights
+        self.synaptic_weights = np.clip(self.synaptic_weights, 0, self.weight_ceiling)
+
+        # Periodically redraw each input group's rates.
+        for group_index, is_group_correlated in enumerate(self.group_correlation_flags):
+            if self.elapsed_time_ms - self.group_last_refresh_ms[group_index] >= self.group_refresh_intervals_ms[group_index]:
+                group_number = group_index + 1
+                if is_group_correlated:
+                    self._refresh_correlated_group_rates(group_number, self.time_step_ms)
+                else:
+                    self._refresh_uncorrelated_group_rates(group_number, self.time_step_ms)
+                self.group_last_refresh_ms[group_index] = self.elapsed_time_ms
+                self.group_refresh_intervals_ms[group_index] = self._draw_refresh_interval_ms()
+
+        return {
+            "postsynaptic_spike": bool(postsynaptic_spike_flag),
+            "membrane_voltage": float(self.membrane_voltage),
+            "total_excitatory_conductance": float(total_excitatory_conductance),
+            "presynaptic_spike_events": presynaptic_spike_events,
+            "postsynaptic_weight_delta": postsynaptic_weight_delta,
+            "presynaptic_weight_delta": presynaptic_weight_delta,
+            "synaptic_weights": self.synaptic_weights.copy(),
+            "postsynaptic_spike_events": self.postsynaptic_times_ms.copy(),
+            "correlated_group_noise": float(self.correlated_group_noise_level_hz),
+        }
 
 @dataclass
 class TraceConfig:
@@ -55,7 +380,7 @@ def _create_neuron_record(neuron, trace_config):
         "final_synaptic_weights": None,
         "input_group_labels": None if neuron.input_group_labels is None else np.asarray(neuron.input_group_labels).copy(),
         "weight_ceiling": float(neuron.weight_ceiling),
-        "synapse_count": int(neuron.synpase_count),
+        "synapse_count": int(neuron.synapse_count),
         "time_step_ms": float(neuron.time_step_ms),
         "voltage_lower_bound": voltage_lower_bound,
         "voltage_upper_bound": voltage_upper_bound,
@@ -318,7 +643,7 @@ def _initialize_live_weight_plot_handles(neuron_layers, monitored_neurons_by_lay
         plot_items = []
         for axis, neuron_index in zip(axes, monitored_indices):
             neuron = neuron_layer[neuron_index]
-            synapse_indices = np.arange(neuron.synpase_count)
+            synapse_indices = np.arange(neuron.synapse_count)
             current_weights = np.asarray(neuron.synaptic_weights, dtype=float)
 
             scatter = axis.scatter(
@@ -333,7 +658,7 @@ def _initialize_live_weight_plot_handles(neuron_layers, monitored_neurons_by_lay
             axis.set_title(_build_live_weight_axis_title(neuron_index, neuron))
             axis.set_xlabel("Synapse Index")
             axis.set_ylabel("Weight")
-            axis.set_xlim(-0.5, neuron.synpase_count - 0.5)
+            axis.set_xlim(-0.5, neuron.synapse_count - 0.5)
             axis.set_ylim(0.0, float(neuron.weight_ceiling) * 1.05)
             axis.grid(alpha=0.3)
 
@@ -730,7 +1055,7 @@ def plot_start_vs_final_weights(neuron_record, title="Starting vs Final Synaptic
                     label=f"Group {int(group_label)}",
                 )
 
-    diagonal_max = float(neuron_record["weight_ceiling"])
+    diagonal_max = float(np.max(np.concatenate((initial_weights, final_weights))))
     axis.set_title(title)
     axis.set_xlabel("Starting synaptic weight")
     axis.set_ylabel("Final synaptic weight")
@@ -897,7 +1222,7 @@ def plot_layer_faceted_start_vs_final_weights(monitored_records_by_layer, layer_
         initial_weights = np.asarray(neuron_record["initial_synaptic_weights"], dtype=float)
         final_weights = np.asarray(neuron_record["final_synaptic_weights"], dtype=float)
         axis.scatter(initial_weights, final_weights, s=18, alpha=0.8, color="tab:blue")
-        diagonal_max = float(neuron_record["weight_ceiling"])
+        diagonal_max = float(np.max(np.concatenate((initial_weights, final_weights))))
         axis.plot([0.0, diagonal_max], [0.0, diagonal_max], linestyle="--", color="gray", linewidth=1.0)
         axis.set_title(f"Layer {layer_index + 1} Neuron {neuron_index}")
         axis.set_xlabel("Start weight")
@@ -1189,4 +1514,3 @@ def plot_pairwise_neuron_cross_correlations(
     plt.show()
 
     return pairwise_result
-
