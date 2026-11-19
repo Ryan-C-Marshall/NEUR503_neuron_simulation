@@ -72,8 +72,12 @@ class Neuron:
         self.input_spike_probabilities = np.zeros(input_count)
         self.presynaptic_trace = np.zeros(input_count)
         self.postsynaptic_trace = 0.0
-        self.postsynaptic_times_ms = np.array([], dtype=float)
+        self.postsynaptic_times_ms = []
         self.last_presynaptic_spike_times_ms = np.ones(input_count) * -np.inf
+        self._presynaptic_weight_delta = np.zeros(input_count)
+
+        # For efficienty purposes, precomupte
+        self._cached_excitatory_decay = np.exp(-time_step_ms / excitatory_decay_tau)
 
         # Input grouping state (set via configure_inputs)
         self.input_group_labels = None
@@ -169,6 +173,7 @@ class Neuron:
 
         if time_step_ms is not None:
             self.time_step_ms = time_step_ms
+            self._cached_excitatory_decay = np.exp(-self.time_step_ms / self.excitatory_decay_tau)
 
         if group_correlation_flags is None:
             highest_group_label = int(np.max(input_group_labels))
@@ -198,11 +203,11 @@ class Neuron:
             self.postsynaptic_weight_delta_rule = postsynaptic_weight_delta_rule
 
     def default_presynaptic_weight_delta_rule(self, presynaptic_spike_events):
-        weight_delta_vector = np.zeros(self.synapse_count)
-        weight_delta_vector[presynaptic_spike_events] = -(
+        self._presynaptic_weight_delta.fill(0.0)
+        self._presynaptic_weight_delta[presynaptic_spike_events] = -(
             self.ltd_step_size() * self.postsynaptic_trace # * self.weight_ceiling
         )
-        return weight_delta_vector
+        return self._presynaptic_weight_delta
 
     def default_postsynaptic_weight_delta_rule(self, postsynaptic_spike_flag):
         if not postsynaptic_spike_flag:
@@ -226,8 +231,8 @@ class Neuron:
         if time_threshold_ms < 0:
             return -1  # Not enough time has elapsed to calculate a valid firing rate
         
-        recent_spikes = self.postsynaptic_times_ms[self.postsynaptic_times_ms >= time_threshold_ms]
-        return len(recent_spikes) / (window_ms / 1000.0)
+        recent_spike_count = sum(spike_time >= time_threshold_ms for spike_time in self.postsynaptic_times_ms)
+        return recent_spike_count / (window_ms / 1000.0)
     
     def ltd_step_size(self):
         return self.ltd_step_size_ratio * self.ltp_step_size
@@ -250,7 +255,13 @@ class Neuron:
         if self.elapsed_time_ms % 5000 == 0:
             print(f"\rUpdated ltd_step_size_ratio to {self.ltd_step_size_ratio:.4f} based on recent firing rate of {self.recent_firing_rate_hz:.2f} Hz (error: {firing_rate_error:.2f} Hz) at time {self.elapsed_time_ms}", end="")
 
-    def tick(self, presynaptic_spike_events=None):
+    def tick(
+        self,
+        presynaptic_spike_events=None,
+        *,
+        copy_results=True,
+        include_postsynaptic_history=True,
+    ):
         if self.input_group_labels is None or self.group_refresh_intervals_ms is None:
             raise ValueError("Call configure_inputs(input_group_labels, average_correlation_time_ms, ...) before tick().")
 
@@ -265,7 +276,8 @@ class Neuron:
         self.presynaptic_trace += (-self.presynaptic_trace * self.time_step_ms + presynaptic_spike_events) / self.ltp_trace_tau
 
         # Sum exponentially decaying EPSCs from all presynaptic spikes.
-        self.excitatory_trace *= np.exp(-self.time_step_ms / self.excitatory_decay_tau)
+        self.excitatory_trace *= self._cached_excitatory_decay
+
         self.excitatory_trace[presynaptic_spike_events] += 1.0
         total_excitatory_conductance = float(np.dot(self.synaptic_weights, self.excitatory_trace))
 
@@ -283,7 +295,7 @@ class Neuron:
         if self.membrane_voltage >= self.spike_threshold:
             self.membrane_voltage = self.reset_voltage
             postsynaptic_spike_flag = 1
-            self.postsynaptic_times_ms = np.append(self.postsynaptic_times_ms, self.elapsed_time_ms)
+            self.postsynaptic_times_ms.append(float(self.elapsed_time_ms))
 
             postsynaptic_weight_delta = self.calculate_weight_delta_on_postsynaptic_spike(postsynaptic_spike_flag)
 
@@ -332,8 +344,14 @@ class Neuron:
             "presynaptic_spike_events": presynaptic_spike_events,
             "postsynaptic_weight_delta": postsynaptic_weight_delta,
             "presynaptic_weight_delta": presynaptic_weight_delta,
-            "synaptic_weights": self.synaptic_weights.copy(),
-            "postsynaptic_spike_events": self.postsynaptic_times_ms.copy(),
+            "synaptic_weights": self.synaptic_weights.copy() if copy_results else self.synaptic_weights,
+            "postsynaptic_spike_events": (
+                np.asarray(self.postsynaptic_times_ms, dtype=float).copy()
+                if include_postsynaptic_history and copy_results
+                else np.asarray(self.postsynaptic_times_ms, dtype=float)
+                if include_postsynaptic_history
+                else np.array([], dtype=float)
+            ),
             "correlated_group_noise": float(self.correlated_group_noise_level_hz),
         }
 
@@ -501,9 +519,16 @@ def run_single_neuron_simulation_with_recording(
 
     while (float(neuron.elapsed_time_ms) - run_start_time_ms) < float(trace_config.simulation_duration_ms):
         if presynaptic_event_provider is None:
-            simulation_data = neuron.tick()
+            simulation_data = neuron.tick(
+                copy_results=False,
+                include_postsynaptic_history=trace_config.record_postsynaptic_spike_lines,
+            )
         else:
-            simulation_data = neuron.tick(presynaptic_event_provider())
+            simulation_data = neuron.tick(
+                presynaptic_event_provider(),
+                copy_results=False,
+                include_postsynaptic_history=trace_config.record_postsynaptic_spike_lines,
+            )
         _append_neuron_record(neuron_record, simulation_data, neuron, trace_config)
 
     _finalize_neuron_record(neuron_record, neuron, trace_config)
@@ -568,9 +593,17 @@ def run_multilayer_simulation_with_recording(
 
             for neuron_index, neuron in enumerate(neuron_layer):
                 if layer_index == 0:
-                    simulation_data = neuron.tick(input_generator.generate_next_activity())
+                    simulation_data = neuron.tick(
+                        input_generator.generate_next_activity(),
+                        copy_results=False,
+                        include_postsynaptic_history=trace_config.record_postsynaptic_spike_lines,
+                    )
                 else:
-                    simulation_data = neuron.tick(previous_layer_spike_events)
+                    simulation_data = neuron.tick(
+                        previous_layer_spike_events,
+                        copy_results=False,
+                        include_postsynaptic_history=trace_config.record_postsynaptic_spike_lines,
+                    )
 
                 postsynaptic_spike_flag = bool(simulation_data["postsynaptic_spike"])
                 postsynaptic_spike_events.append(postsynaptic_spike_flag)
