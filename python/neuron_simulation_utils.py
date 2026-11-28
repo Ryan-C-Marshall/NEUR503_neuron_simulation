@@ -261,11 +261,14 @@ class Neuron:
         self,
         presynaptic_spike_events=None,
         *,
+        firing_rate_hz=None,
         copy_results=True,
         include_postsynaptic_history=True,
     ):
         if self.input_group_labels is None or self.group_refresh_intervals_ms is None:
             raise ValueError("Call configure_inputs(input_group_labels, average_correlation_time_ms, ...) before tick().")
+        if firing_rate_hz is not None and (not np.isfinite(firing_rate_hz) or firing_rate_hz < 0):
+            raise ValueError("firing_rate_hz must be a finite, non-negative value.")
 
         self.elapsed_time_ms += self.time_step_ms
 
@@ -294,7 +297,11 @@ class Neuron:
         postsynaptic_spike_flag = 0
         postsynaptic_weight_delta = np.zeros(self.synapse_count)
 
-        if self.membrane_voltage >= self.spike_threshold:
+        rate_override_spike = (
+            firing_rate_hz is not None
+            and np.random.rand() < min(firing_rate_hz * self.time_step_ms / 1000.0, 1.0)
+        )
+        if self.membrane_voltage >= self.spike_threshold or rate_override_spike:
             self.membrane_voltage = self.reset_voltage
             postsynaptic_spike_flag = 1
             self.postsynaptic_times_ms.append(float(self.elapsed_time_ms))

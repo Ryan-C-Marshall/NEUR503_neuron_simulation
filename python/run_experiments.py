@@ -21,7 +21,7 @@ import plotting_statistics_utils
 # Initialize a Neuron and configure run parameters.
 
 REFERENCE_SYNAPSE_COUNT = 50
-_input_count = 225
+_input_count = 100
 
 # Types of neurons
 no_oscillation_neuron = Neuron(
@@ -70,7 +70,7 @@ dynamic_weight_delta_neuron = Neuron(
     input_count=_input_count,
     ltp_trace_tau=20.0,
     ltd_trace_tau=20.0,
-    ltp_step_size=0.0015 * 25, # _input_count / 4,
+    ltp_step_size=0.0015 * 8, # 25 # _input_count / 4,
     ltd_step_size_ratio = 2.1,
     weight_ceiling=1,
     excitatory_decay_tau=5.0,
@@ -90,17 +90,20 @@ dynamic_weight_delta_neuron = Neuron(
 from collections.abc import Callable
 
 # LTP / LTD constants
-target_proportion_of_potentiated_synapses = 0.25
+target_proportion_of_potentiated_synapses = 0.4
 
 # k0. Higher k0 means faster decay of potentiated synapses.
 # Too high, and all synapses get depressed too far.
 # Too low, and individual synapses can saturate regardless of group.
-LTP_DECAY_CONSTANT = 3.35
+LTP_DECAY_CONSTANT = 3.2
 # At N = 100 and 0.25 correlated proportion:
 #   4.2: Works reasonably well.
 #   4.1: About 1/3 of the correlated are potentiated. The rest are depressed.
 #   5.5: A little too high.
 #   5.3: Works quite well.
+# At N = 100 and 0.4 correlated proportion:
+#   4: Works reasonably well. Could probably go even lower.
+#   3.2: Works well. Wouldn't go lower.
 # At N = 200 and 0.25 correlated proportion:
 #   5.2: Doesn't work at 200 inputs (0.25 proportion)
 #   4.8: Works okay but not great at 200 (0.25) -- the uncorrelated group fails to depress while only some correlated neurons potentiate.
