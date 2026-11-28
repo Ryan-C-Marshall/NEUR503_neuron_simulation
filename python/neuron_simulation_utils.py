@@ -586,7 +586,7 @@ def run_multilayer_simulation_with_recording(
     elapsed_time_ms = 0.0
     while elapsed_time_ms < float(trace_config.simulation_duration_ms):
         if print_times:
-            print(f"Elapsed time: {elapsed_time_ms:.1f} ms / {trace_config.simulation_duration_ms:.1f} ms")
+            print(f"\rElapsed time: {elapsed_time_ms:.1f} ms / {trace_config.simulation_duration_ms:.1f} ms", end="")
             
         previous_layer_spike_events = None
 

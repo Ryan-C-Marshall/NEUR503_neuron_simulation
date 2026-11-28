@@ -101,6 +101,134 @@ def _close_live_weight_plot_handles(live_weight_plot_handles_by_layer):
         plt.close(live_plot_handle["figure"])
 
 
+def _initialize_live_voltage_plot(
+    voltage_lower_bound,
+    voltage_upper_bound,
+    needs_presynaptic_event_data=False,
+):
+    figure, axis = plt.subplots(figsize=(11, 4.5))
+    (voltage_line,) = axis.plot(
+        [],
+        [],
+        color="black",
+        linewidth=1.2,
+        label="Membrane voltage",
+    )
+    axis.set_title("Membrane Voltage Over Time")
+    axis.set_xlabel("Time (ms)")
+    axis.set_ylabel("Membrane Voltage (mV)")
+    axis.set_ylim(voltage_lower_bound, voltage_upper_bound)
+    axis.grid(alpha=0.3)
+
+    presynaptic_colormap = plt.cm.viridis
+    presynaptic_weight_normalizer = plt.Normalize(vmin=0.0, vmax=1.0)
+    presynaptic_scalar_mappable = None
+    presynaptic_colorbar = None
+
+    if needs_presynaptic_event_data:
+        presynaptic_scalar_mappable = plt.cm.ScalarMappable(
+            norm=presynaptic_weight_normalizer,
+            cmap=presynaptic_colormap,
+        )
+        presynaptic_scalar_mappable.set_array([])
+        presynaptic_colorbar = figure.colorbar(
+            presynaptic_scalar_mappable,
+            ax=axis,
+            label="Total weight of active presynaptic synapses",
+        )
+
+    plt.show(block=False)
+
+    return {
+        "figure": figure,
+        "axis": axis,
+        "voltage_line": voltage_line,
+        "voltage_lower_bound": float(voltage_lower_bound),
+        "voltage_upper_bound": float(voltage_upper_bound),
+        "presynaptic_colormap": presynaptic_colormap,
+        "presynaptic_weight_normalizer": presynaptic_weight_normalizer,
+        "presynaptic_scalar_mappable": presynaptic_scalar_mappable,
+        "presynaptic_colorbar": presynaptic_colorbar,
+        "last_plotted_presynaptic_event_count": 0,
+        "last_plotted_postsynaptic_spike_count": 0,
+    }
+
+
+def _update_live_voltage_plot(
+    live_voltage_plot,
+    voltage_time_ms,
+    membrane_voltage_trace,
+    current_time_ms,
+    presynaptic_event_times_ms,
+    presynaptic_event_total_weights,
+    postsynaptic_spike_times_ms,
+    needs_presynaptic_event_data=False,
+    needs_postsynaptic_event_data=False,
+):
+    figure = live_voltage_plot["figure"]
+    axis = live_voltage_plot["axis"]
+    voltage_line = live_voltage_plot["voltage_line"]
+    voltage_lower_bound = live_voltage_plot["voltage_lower_bound"]
+    voltage_upper_bound = live_voltage_plot["voltage_upper_bound"]
+
+    voltage_line.set_data(voltage_time_ms, membrane_voltage_trace)
+    axis.set_xlim(0, max(10, current_time_ms))
+
+    if needs_presynaptic_event_data and presynaptic_event_total_weights:
+        observed_weight_min = float(np.min(presynaptic_event_total_weights))
+        observed_weight_max = float(np.max(presynaptic_event_total_weights))
+        if np.isclose(observed_weight_min, observed_weight_max):
+            observed_weight_max = observed_weight_min + 1e-9
+
+        presynaptic_weight_normalizer = plt.Normalize(
+            vmin=observed_weight_min,
+            vmax=observed_weight_max,
+        )
+        presynaptic_scalar_mappable = live_voltage_plot["presynaptic_scalar_mappable"]
+        presynaptic_scalar_mappable.set_norm(presynaptic_weight_normalizer)
+        live_voltage_plot["presynaptic_colorbar"].update_normal(presynaptic_scalar_mappable)
+        live_voltage_plot["presynaptic_weight_normalizer"] = presynaptic_weight_normalizer
+
+        last_count = live_voltage_plot["last_plotted_presynaptic_event_count"]
+        new_event_times = presynaptic_event_times_ms[last_count:]
+        new_event_weights = presynaptic_event_total_weights[last_count:]
+        if new_event_times:
+            presynaptic_line_colors = live_voltage_plot["presynaptic_colormap"](
+                presynaptic_weight_normalizer(new_event_weights)
+            )
+            axis.vlines(
+                new_event_times,
+                voltage_lower_bound,
+                voltage_upper_bound,
+                colors=presynaptic_line_colors,
+                alpha=0.55,
+                linewidth=1.1,
+            )
+            live_voltage_plot["last_plotted_presynaptic_event_count"] = len(presynaptic_event_times_ms)
+
+    if needs_postsynaptic_event_data:
+        last_count = live_voltage_plot["last_plotted_postsynaptic_spike_count"]
+        new_spike_times = postsynaptic_spike_times_ms[last_count:]
+        if new_spike_times.size > 0:
+            axis.vlines(
+                new_spike_times,
+                voltage_lower_bound,
+                voltage_upper_bound,
+                colors="tab:red",
+                alpha=0.50,
+                linewidth=0.9,
+            )
+            live_voltage_plot["last_plotted_postsynaptic_spike_count"] = len(postsynaptic_spike_times_ms)
+
+    figure.canvas.draw_idle()
+    plt.pause(0.001)
+
+
+def _close_live_voltage_plot(live_voltage_plot):
+    if live_voltage_plot is not None:
+        plt.close(live_voltage_plot["figure"])
+
+
 def _build_live_weight_axis_title(neuron_index, neuron):
     ltp_ltd_ratio = _get_ltp_ltd_ratio(neuron)
     firing_rate_error_hz = _get_firing_rate_error_hz(neuron)
