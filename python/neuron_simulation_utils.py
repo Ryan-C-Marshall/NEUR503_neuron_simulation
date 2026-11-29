@@ -6,14 +6,24 @@ from collections.abc import Callable
 import numpy as np
 from dataclasses import dataclass
 
-from plotting_statistics_utils import (
-    _close_live_voltage_plot_handles,
-    _close_live_weight_plot_handles,
-    _initialize_live_voltage_plot_handles,
-    _initialize_live_weight_plot_handles,
-    _update_live_voltage_plot_handles,
-    _update_live_weight_plot_handles,
-)
+if __package__:
+    from .plotting_statistics_utils import (
+        _close_live_voltage_plot_handles,
+        _close_live_weight_plot_handles,
+        _initialize_live_voltage_plot_handles,
+        _initialize_live_weight_plot_handles,
+        _update_live_voltage_plot_handles,
+        _update_live_weight_plot_handles,
+    )
+else:
+    from plotting_statistics_utils import (
+        _close_live_voltage_plot_handles,
+        _close_live_weight_plot_handles,
+        _initialize_live_voltage_plot_handles,
+        _initialize_live_weight_plot_handles,
+        _update_live_voltage_plot_handles,
+        _update_live_weight_plot_handles,
+    )
 
 # Define the Neuron class.
 class Neuron:
@@ -98,6 +108,7 @@ class Neuron:
 
         self.homeostatic_plasticity_step_size = homeostatic_plasticity_step_size
         self.homeostatic_plasticity_firing_rate_integration_tau = homeostatic_plasticity_firing_rate_integration_tau
+        self.show_homeostatic_plasticity_updates = True
         self.recent_firing_rate_hz = 0.0
         if target_firing_rate_hz is None and homeostatic_plasticity_step_size is None:
             self.homeostatic_plasticity_enabled = False
@@ -254,7 +265,7 @@ class Neuron:
         # self.ltd_step_size_ratio -= homeostatic_weight_delta
         self.ltd_step_size_ratio *= (1 - homeostatic_weight_delta)
 
-        if self.elapsed_time_ms % 5000 == 0:
+        if self.show_homeostatic_plasticity_updates and self.elapsed_time_ms % 5000 == 0:
             print(f"\rUpdated ltd_step_size_ratio to {self.ltd_step_size_ratio:.4f} based on recent firing rate of {self.recent_firing_rate_hz:.2f} Hz (error: {firing_rate_error:.2f} Hz) at time {self.elapsed_time_ms}", end="")
 
     def tick(
